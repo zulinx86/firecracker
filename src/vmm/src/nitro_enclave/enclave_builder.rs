@@ -186,6 +186,7 @@ fn validate_supported_features(machine_config: &MachineConfig) -> Result<(), Enc
     let MachineConfig {
         vcpu_count: _,
         mem_size_mib: _,
+        secret_free,
         smt,
         cpu_template,
         track_dirty_pages,
@@ -202,6 +203,7 @@ fn validate_supported_features(machine_config: &MachineConfig) -> Result<(), Enc
     }
 
     for (present, name) in [
+        (*secret_free, "secret_free"),
         (*smt, "smt"),
         (cpu_template.is_some(), "cpu_template"),
         (*track_dirty_pages, "track_dirty_pages"),
@@ -695,6 +697,13 @@ mod tests {
         validate_supported_features(&MachineConfig::default()).unwrap();
 
         let cases = [
+            (
+                "secret_free",
+                MachineConfig {
+                    secret_free: true,
+                    ..Default::default()
+                },
+            ),
             (
                 "smt",
                 MachineConfig {
