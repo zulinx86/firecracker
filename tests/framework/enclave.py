@@ -295,6 +295,7 @@ def enclave_basic_config(
     enable_entropy_device=False,
     cpu_ids: list[int] | None = None,
     pcie_hotplug_ports: int = None,
+    secret_free=None,
 ):
     """Configure an enclave microVM up to the pre-start state.
 
@@ -321,6 +322,11 @@ def enclave_basic_config(
         raise EnclaveConfigError(
             "Enclave backend cannot express dirty page tracking; pin this "
             "test to KVM with @pin_vm_backend(VM_BACKEND_KVM)."
+        )
+    if secret_free:
+        raise EnclaveConfigError(
+            "Enclave backend cannot express secret freedom; pin this test "
+            "to KVM with @pin_vm_backend(VM_BACKEND_KVM)."
         )
     # `pcie_hotplug_ports` reserves KVM PCIe root ports for hot-plug. An enclave
     # guest gets its root ports from the NE hypervisor and enables hot-plug with

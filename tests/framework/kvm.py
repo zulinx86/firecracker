@@ -74,6 +74,7 @@ def kvm_basic_config(
     enable_entropy_device=False,
     pcie_hotplug_ports: int = None,
     mem_backend: str = None,
+    secret_free=None,
 ):
     """Shortcut for quickly configuring a microVM.
 
@@ -95,6 +96,9 @@ def kvm_basic_config(
     mem_backend_config = None
     if mem_backend is not None:
         mem_backend_config = vm.spawn_mem_backend(mem_backend)
+    # Omit the field for A/B revisions that predate secret-free support.
+    # TODO: Remove this workaround once all A/B baseline revisions support secret_free.
+    kwargs = {"secret_free": True} if secret_free else {}
     vm.api.machine_config.put(
         vcpu_count=vcpu_count,
         smt=smt,
@@ -103,10 +107,12 @@ def kvm_basic_config(
         huge_pages=huge_pages,
         pcie_hotplug_ports=pcie_hotplug_ports,
         mem_backend=mem_backend_config,
+        **kwargs,
     )
     vm.huge_pages = huge_pages
     vm.vcpus_count = vcpu_count
     vm.mem_size_bytes = mem_size_mib * 2**20
+    vm.secret_free = secret_free or False
 
     if vm.custom_cpu_template is not None:
         vm.set_cpu_template(vm.custom_cpu_template)
