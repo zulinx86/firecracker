@@ -112,6 +112,7 @@ def launch_boottime_vm(
     mem_size_mib,
     pci_enabled,
     boot_from_pmem,
+    secret_free,
     huge_pages=HugePagesConfig.NONE,
 ):
     """Launch a microVM configured for boot-time measurement.
@@ -145,6 +146,7 @@ def launch_boottime_vm(
             boot_args=boot_args,
             enable_entropy_device=entropy,
             huge_pages=huge_pages,
+            secret_free=secret_free,
         )
     else:
         vm.basic_config(
@@ -154,6 +156,7 @@ def launch_boottime_vm(
             boot_args=boot_args + " rootflags=dax",
             enable_entropy_device=entropy,
             huge_pages=huge_pages,
+            secret_free=secret_free,
         )
         vm.add_pmem("pmem", rootfs, True, True)
 
@@ -174,10 +177,20 @@ def launch_boottime_vm(
 # is nothing to assert.
 @pytest.mark.serial
 @pin_vm_backend(VM_BACKEND_KVM)
-def test_boot_timer(microvm_factory, vm_backend, guest_kernel, rootfs, pci_enabled):
+def test_boot_timer(
+    microvm_factory, vm_backend, guest_kernel, rootfs, pci_enabled, secret_free
+):
     """Tests that the boot timer device works"""
     launch_boottime_vm(
-        microvm_factory, vm_backend, guest_kernel, rootfs, 1, 128, pci_enabled, False
+        microvm_factory,
+        vm_backend,
+        guest_kernel,
+        rootfs,
+        1,
+        128,
+        pci_enabled,
+        False,
+        secret_free,
     )
 
 
@@ -200,6 +213,7 @@ def test_boottime(
     mem_size_mib,
     boot_from_pmem,
     pci_enabled,
+    secret_free,
     huge_pages,
     metrics,
 ):
@@ -214,6 +228,12 @@ def test_boottime(
     if vm_backend.is_enclave and mem_size_mib < MIN_ENCLAVE_MEM_SIZE_MIB:
         pytest.skip(f"{mem_size_mib} MiB is below the enclave memory floor")
 
+    # Secret free VMs are backed by guest_memfd, which cannot be combined with huge
+    # pages, so /machine-config rejects the combination. The two parameters are
+    # independent, so their product includes pairs that are invalid by construction.
+    if secret_free and huge_pages != HugePagesConfig.NONE:
+        pytest.skip("secret freedom and huge pages are mutually exclusive")
+
     for i in range(10):
         vm, boot_time_us, cpu_boot_time_us = launch_boottime_vm(
             microvm_factory,
@@ -224,6 +244,7 @@ def test_boottime(
             mem_size_mib,
             pci_enabled,
             boot_from_pmem,
+            secret_free,
             huge_pages,
         )
 

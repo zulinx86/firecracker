@@ -41,7 +41,7 @@ def consume_ping_output(ping_putput):
 
 
 @pytest.fixture
-def network_microvm(uvm, vcpu_count):
+def network_microvm(uvm, vcpu_count, secret_free):
     """Creates a microVM with the networking setup used by this file.
     This fixture receives its vCPU count from the shared vcpu_count dimension.
     """
@@ -49,7 +49,9 @@ def network_microvm(uvm, vcpu_count):
 
     vm = uvm
     vm.spawn(log_level="Info", emit_metrics=True)
-    vm.basic_config(vcpu_count=vcpu_count, mem_size_mib=guest_mem_mib)
+    vm.basic_config(
+        vcpu_count=vcpu_count, mem_size_mib=guest_mem_mib, secret_free=secret_free
+    )
     vm.add_net_iface()
     vm.start()
 
