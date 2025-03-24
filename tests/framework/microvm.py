@@ -292,6 +292,7 @@ class Microvm:
         self.huge_pages = HugePagesConfig.NONE
         self.vcpus_count = None
         self.mem_size_bytes = None
+        self.secret_free = False
         self.cpu_template_name = "None"
         # Set by start(); None until the VM is started with a net iface.
         self.time_to_ssh_up_us = None
@@ -561,6 +562,7 @@ class Microvm:
             "guest_memory": f"{self.mem_size_bytes / (1024 * 1024)}MB",
             "pci": f"{self.pci_enabled}",
             "backend": str(self.backend),
+            "secret_free": str(self.secret_free or False),
         }
 
     @property

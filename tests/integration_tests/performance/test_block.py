@@ -142,6 +142,7 @@ def test_block_performance(
     fio_block_size,
     fio_engine,
     threaded,
+    secret_free,
     metrics,
     results_dir,
 ):
@@ -153,10 +154,16 @@ def test_block_performance(
     """
     if threaded and fio_engine == fio.Engine.PSYNC:
         pytest.skip("threaded runs use libaio only, to keep the matrix small")
+    if secret_free and io_engine == "Async":
+        pytest.skip("userspace bounce buffers not supported with async block engine")
     num_queues = vcpu_count if threaded else None
+
     vm = uvm
+    vm.memory_monitor = None
     vm.spawn(log_level="Info", emit_metrics=True)
-    vm.basic_config(vcpu_count=vcpu_count, mem_size_mib=GUEST_MEM_MIB)
+    vm.basic_config(
+        vcpu_count=vcpu_count, mem_size_mib=GUEST_MEM_MIB, secret_free=secret_free
+    )
     vm.add_net_iface()
     # Add a secondary block device for benchmark tests.
     fs = drive_tools.FilesystemFile(
