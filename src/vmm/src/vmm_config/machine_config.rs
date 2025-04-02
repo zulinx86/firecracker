@@ -379,6 +379,15 @@ impl MachineConfig {
             return Err(MachineConfigError::InvalidMemBackend);
         }
 
+        // With secret freedom, guest memory is a guest_memfd, not the memfd that a memory backend
+        // is told to expect.
+        if secret_free && mem_backend.is_some() {
+            return Err(MachineConfigError::Incompatible(
+                "secret freedom",
+                "memory backends",
+            ));
+        }
+
         Ok(MachineConfig {
             vcpu_count,
             mem_size_mib,
@@ -550,6 +559,22 @@ mod tests {
             Err(MachineConfigError::Incompatible(
                 "secret freedom",
                 "diff snapshots"
+            ))
+        );
+
+        let res = mconf.update(&MachineConfigUpdate {
+            mem_backend: Some(Some(MemBackendConfig {
+                backend_path: PathBuf::from("/backend.sock"),
+                backend_type: MemBackendType::SharedMemfd,
+            })),
+            secret_free: Some(true),
+            ..Default::default()
+        });
+        assert_eq!(
+            res,
+            Err(MachineConfigError::Incompatible(
+                "secret freedom",
+                "memory backends"
             ))
         );
     }
