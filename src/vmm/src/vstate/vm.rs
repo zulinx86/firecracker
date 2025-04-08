@@ -41,7 +41,7 @@ use crate::vstate::interrupts::{InterruptError, MsixVector, MsixVectorGroup};
 use crate::vstate::kvm::Kvm;
 use crate::vstate::memory::{
     GuestMemoryExtension, GuestMemoryMmap, GuestMemoryRegion, GuestMemorySlot, GuestMemoryState,
-    GuestRegionMmap, GuestRegionMmapExt, MemoryError,
+    GuestRegionMmap, GuestRegionMmapExt, MaybeBounce, MemoryError,
 };
 use crate::vstate::resources::ResourceAllocator;
 use crate::vstate::vcpu::{StartThreadedError, VcpuError, VcpuHandle};
@@ -756,7 +756,7 @@ impl KvmVm {
         // Need to check this here, as we create the file in the line below
         let file_existed = mem_file_path.exists();
 
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
@@ -790,6 +790,9 @@ impl KvmVm {
         file.set_len(expected_size)
             .map_err(|e| MemoryBackingFile("set_length", e))?;
 
+        // With secret freedom, guest memory has to go through a userspace bounce buffer on its way
+        // to the file.
+        let mut file = MaybeBounce::<_, 4096>::new_persistent(file, self.secret_free());
         self.snapshot_memory_to_file(&mut file, snapshot_type, sync_snapshot_files)
     }
 
@@ -939,6 +942,12 @@ trait MemoryFile: WriteVolatile + Seek + Write {
 impl MemoryFile for File {
     fn sync_all(&self) -> std::io::Result<()> {
         File::sync_all(self)
+    }
+}
+
+impl<F: MemoryFile, const N: usize> MemoryFile for MaybeBounce<F, N> {
+    fn sync_all(&self) -> std::io::Result<()> {
+        self.target.sync_all()
     }
 }
 
