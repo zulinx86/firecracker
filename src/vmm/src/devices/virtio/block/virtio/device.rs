@@ -476,6 +476,9 @@ pub struct VirtioBlock {
     pub(crate) rate_limiter: Arc<Mutex<RateLimiter>>,
     pub(crate) state: BlockRuntimeState,
     pub metrics: Arc<BlockDeviceMetrics>,
+    /// Whether I/O goes through userspace bounce buffers. Tracked here because worker threads
+    /// own the file engines while a threaded device is active.
+    pub(crate) userspace_bouncing: bool,
 }
 
 /// State of the block data-path resources.
@@ -634,6 +637,7 @@ impl VirtioBlock {
             rate_limiter: Arc::new(Mutex::new(rate_limiter)),
             state: BlockRuntimeState::Configuring(resources, Vec::new()),
             metrics,
+            userspace_bouncing: false,
         })
     }
 
@@ -874,6 +878,25 @@ impl VirtioDevice for VirtioBlock {
 
     fn set_acked_features(&mut self, acked_features: u64) {
         self.acked_features = acked_features;
+    }
+
+    fn force_userspace_bounce_buffers(&mut self) {
+        // Every queue has a file engine of its own. Worker threads own them while a threaded
+        // device is active, so this has to happen before activation.
+        for resource in self.resources_mut() {
+            match resource.disk.file_engine {
+                FileEngine::Async(_) => panic!("No idea how this is supposed to work for io_uring"),
+                FileEngine::Sync(ref mut engine) => engine.start_bouncing(),
+                // Reads already go through a buffer of the engine's own, and writes are not
+                // supported, so the kernel never touches guest memory.
+                FileEngine::Vmdk(_) => (),
+            }
+        }
+        self.userspace_bouncing = true;
+    }
+
+    fn userspace_bounce_buffers(&self) -> bool {
+        self.userspace_bouncing
     }
 
     fn num_queues(&self) -> usize {

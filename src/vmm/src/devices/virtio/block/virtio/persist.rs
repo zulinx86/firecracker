@@ -18,7 +18,7 @@ use crate::devices::virtio::block::virtio::device::{
     FileEngineType, VirtioBlkTopology, VirtioBlockConfig,
 };
 use crate::devices::virtio::block::virtio::metrics::{BlockDeviceMetrics, METRICS};
-use crate::devices::virtio::device::VirtioDeviceType;
+use crate::devices::virtio::device::{VirtioDevice, VirtioDeviceType};
 use crate::devices::virtio::generated::virtio_blk::{
     VIRTIO_BLK_F_DISCARD, VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO,
 };
@@ -94,6 +94,7 @@ impl Persist<'_> for VirtioBlock {
                     .map(WorkerHandle::get_queue_state)
                     .collect(),
                 activated: true,
+                bounce_in_userspace: self.userspace_bounce_buffers(),
             }
         } else {
             VirtioDeviceState::from_device(self, self.resources().iter().map(|r| &r.queue))
@@ -189,7 +190,7 @@ impl Persist<'_> for VirtioBlock {
                 .or_insert_with(|| Arc::new(BlockDeviceMetrics::default())),
         );
 
-        Ok(VirtioBlock {
+        let mut dev = VirtioBlock {
             avail_features: state.virtio_state.avail_features,
             acked_features: state.virtio_state.acked_features,
             config_space,
@@ -199,7 +200,14 @@ impl Persist<'_> for VirtioBlock {
             rate_limiter: Arc::new(Mutex::new(rate_limiter)),
             state: BlockRuntimeState::Configuring(resources, Vec::new()),
             metrics,
-        })
+            userspace_bouncing: false,
+        };
+
+        if state.virtio_state.bounce_in_userspace {
+            dev.force_userspace_bounce_buffers()
+        }
+
+        Ok(dev)
     }
 }
 
@@ -209,6 +217,7 @@ mod tests {
     use vmm_sys_util::tempfile::TempFile;
 
     use super::*;
+    use crate::devices::virtio::block::virtio::io::FileEngine;
     use crate::devices::virtio::block::virtio::test_utils::{
         default_block_with_path, default_config, set_queue,
     };
@@ -393,5 +402,51 @@ mod tests {
                 assert_eq!(restored.queue_config(idx), block.queue_config(idx));
             }
         }
+    }
+
+    #[test]
+    fn test_mq_bounce_persistence() {
+        let all_engines_bounce = |block: &VirtioBlock| {
+            block.resources().iter().all(|resource| {
+                matches!(
+                    &resource.disk.file_engine,
+                    FileEngine::Sync(engine) if engine.is_bouncing()
+                )
+            })
+        };
+
+        let disk = TempFile::new().unwrap();
+        disk.as_file().set_len(0x1000).unwrap();
+        let disk_path = disk.as_path().to_str().unwrap().to_owned();
+        let mut config = default_config(disk_path, FileEngineType::Sync);
+        config.num_queues = NonZeroU16::new(2);
+        let mut block = VirtioBlock::new(config).unwrap();
+        assert!(!block.userspace_bounce_buffers());
+
+        // Bouncing is switched on in the file engine of every queue.
+        block.force_userspace_bounce_buffers();
+        assert!(block.userspace_bounce_buffers());
+        assert!(all_engines_bounce(&block));
+
+        // Worker threads own the engines of an active threaded device; bouncing is still
+        // reported.
+        block.spawn_worker(Arc::new(vec![])).unwrap();
+        let mem = default_mem();
+        let vq = VirtQueue::new(GuestAddress(0), &mem, BLOCK_QUEUE_SIZE);
+        set_queue(&mut block, 0, vq.create_queue());
+        block.set_acked_features(block.avail_features());
+        block.activate(mem.clone(), default_interrupt()).unwrap();
+        assert!(block.is_threaded_active());
+        assert!(block.userspace_bounce_buffers());
+        block.prepare_save();
+
+        // The snapshot records it, and a restored device bounces again.
+        let state = block.save();
+        assert!(state.virtio_state.bounce_in_userspace);
+        let serialized = bitcode::serialize(&state).unwrap();
+        let restored_state = bitcode::deserialize(&serialized).unwrap();
+        let restored = VirtioBlock::restore(BlockConstructorArgs { mem }, &restored_state).unwrap();
+        assert!(restored.userspace_bounce_buffers());
+        assert!(all_engines_bounce(&restored));
     }
 }
