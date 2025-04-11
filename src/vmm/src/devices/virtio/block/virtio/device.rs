@@ -885,7 +885,9 @@ impl VirtioDevice for VirtioBlock {
         // device is active, so this has to happen before activation.
         for resource in self.resources_mut() {
             match resource.disk.file_engine {
-                FileEngine::Async(_) => panic!("No idea how this is supposed to work for io_uring"),
+                FileEngine::Async(_) => {
+                    panic!("async engine is incompatible with userspace bounce buffers")
+                }
                 FileEngine::Sync(ref mut engine) => engine.start_bouncing(),
                 // Reads already go through a buffer of the engine's own, and writes are not
                 // supported, so the kernel never touches guest memory.
