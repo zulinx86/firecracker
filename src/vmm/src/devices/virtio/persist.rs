@@ -129,6 +129,8 @@ pub struct VirtioDeviceState {
     pub queues: Vec<QueueState>,
     /// Flag for activated status.
     pub activated: bool,
+    /// Whether this device has to use userspace bounce buffers
+    pub bounce_in_userspace: bool,
 }
 
 impl VirtioDeviceState {
@@ -143,6 +145,7 @@ impl VirtioDeviceState {
             acked_features: device.acked_features(),
             queues: queues.into_iter().map(Persist::save).collect(),
             activated: device.is_activated(),
+            bounce_in_userspace: device.userspace_bounce_buffers(),
         }
     }
 
@@ -305,6 +308,7 @@ mod tests {
             acked_features: 0,
             queues: vec![],
             activated: false,
+            bounce_in_userspace: false,
         };
         let mem = default_mem();
         // Valid checks.
@@ -332,6 +336,7 @@ mod tests {
             acked_features: 0,
             queues: vec![],
             activated: false,
+            bounce_in_userspace: false,
         };
         let good_q = QueueState::default();
         state.queues = vec![good_q];

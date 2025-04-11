@@ -130,6 +130,7 @@ pub struct VsockMuxer {
     ready_events: Vec<EpollEvent>,
     /// Device metrics instance
     pub(crate) metrics: Arc<metrics::VsockDeviceMetrics>,
+    bounce: bool,
 }
 
 impl VsockChannel for VsockMuxer {
@@ -338,6 +339,18 @@ impl VsockBackend for VsockMuxer {
     fn metrics(&self) -> Arc<VsockDeviceMetrics> {
         self.metrics.clone()
     }
+
+    fn start_bouncing(&mut self) {
+        self.bounce = true;
+
+        for conn in self.conn_map.values_mut() {
+            conn.stream.activate()
+        }
+    }
+
+    fn is_bouncing(&self) -> bool {
+        self.bounce
+    }
 }
 
 impl VsockMuxer {
@@ -368,6 +381,7 @@ impl VsockMuxer {
             max_connections: defs::MAX_CONNECTIONS,
             ready_events: vec![EpollEvent::default(); 32],
             metrics: metrics.clone(),
+            bounce: false,
         };
 
         Ok(muxer)
@@ -448,6 +462,7 @@ impl VsockMuxer {
                                     local_port,
                                     peer_port,
                                     self.metrics.clone(),
+                                    self.bounce,
                                 ),
                             )
                         })
@@ -785,6 +800,7 @@ impl VsockMuxer {
                             pkt.hdr.src_port(),
                             pkt.hdr.buf_alloc(),
                             self.metrics.clone(),
+                            self.bounce,
                         ),
                     )
                 })

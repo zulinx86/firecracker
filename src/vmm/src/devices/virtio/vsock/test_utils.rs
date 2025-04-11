@@ -119,6 +119,14 @@ impl VsockBackend for TestBackend {
     fn metrics(&self) -> Arc<VsockDeviceMetrics> {
         self.metrics.clone()
     }
+
+    fn start_bouncing(&mut self) {
+        unimplemented!()
+    }
+
+    fn is_bouncing(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug)]
