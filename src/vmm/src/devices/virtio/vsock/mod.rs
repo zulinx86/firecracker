@@ -201,4 +201,10 @@ pub trait VsockBackend: VsockChannel + VsockEpollListener + Send {
 
     /// Metrics instance shared by the device, the backend and its connections.
     fn metrics(&self) -> Arc<VsockDeviceMetrics>;
+
+    /// Start bouncing all I/O through userspace bounce buffers.
+    fn start_bouncing(&mut self);
+
+    /// Returns `true` if this backend is bouncing I/O through userspace bounce buffers.
+    fn is_bouncing(&self) -> bool;
 }
