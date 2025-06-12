@@ -5,21 +5,29 @@
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     clippy::undocumented_unsafe_blocks,
+    clippy::ptr_as_ptr,
     // Not everything is used by both binaries
     dead_code
 )]
 
-use std::collections::HashMap;
+mod userfault_bitmap;
+
 use std::ffi::c_void;
 use std::fs::File;
+use std::io::{Read, Write};
+use std::num::NonZero;
 use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::net::UnixStream;
 use std::ptr;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Deserializer, StreamDeserializer};
 use userfaultfd::{Error, Event, Uffd};
 use vmm_sys_util::sock_ctrl_msg::ScmSocket;
+
+use crate::uffd_utils::userfault_bitmap::UserfaultBitmap;
 
 // This is the same with the one used in src/vmm.
 /// This describes the mapping between Firecracker base virtual address and offset in the
@@ -39,8 +47,6 @@ pub struct GuestRegionMapping {
     pub offset: u64,
     /// The configured page size for this memory region.
     pub page_size: usize,
-    #[deprecated]
-    pub page_size_kib: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -116,6 +122,9 @@ pub struct UffdHandler {
     pub page_size: usize,
     backing_buffer: *const u8,
     uffd: Uffd,
+    pub guest_memfd: Option<File>,
+    pub guest_memfd_addr: Option<*mut u8>,
+    pub userfault_bitmap: Option<UserfaultBitmap>,
 }
 
 impl UffdHandler {
@@ -123,8 +132,8 @@ impl UffdHandler {
         stream: &UnixStream,
     ) -> Result<(String, Vec<File>), std::io::Error> {
         let mut message_buf = vec![0u8; 1024];
-        // Firecracker sends one or two fds, see `Runtime::run`.
-        let mut fds = [-1; 2];
+        // Firecracker sends up to three fds, see `Runtime::construct_handler`.
+        let mut fds = [-1; 3];
         let mut iovecs = [libc::iovec {
             iov_base: message_buf.as_mut_ptr().cast::<c_void>(),
             iov_len: message_buf.len(),
@@ -173,17 +182,37 @@ impl UffdHandler {
         panic!("Could not get fds and mappings after 5 retries");
     }
 
-    /// Serves page faults on `uffd` for the regions described by `body`, from the memory file
-    /// mapped at `backing_buffer`, `size` bytes long.
-    pub fn new(body: &str, uffd: File, backing_buffer: *const u8, size: usize) -> Self {
-        let mappings = serde_json::from_str::<Vec<GuestRegionMapping>>(body).unwrap_or_else(|_| {
-            panic!("Cannot deserialize memory mappings. Received body: {body}")
-        });
+    fn mmap_helper(len: libc::size_t, fd: libc::c_int) -> *mut libc::c_void {
+        // SAFETY: `mmap` is a safe function to call with valid parameters.
+        let ret = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                len,
+                libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+
+        assert_ne!(ret, libc::MAP_FAILED);
+
+        ret
+    }
+
+    pub fn from_mappings(
+        mappings: Vec<GuestRegionMapping>,
+        uffd: File,
+        guest_memfd: Option<File>,
+        userfault_bitmap_memfd: Option<File>,
+        backing_buffer: *const u8,
+        size: usize,
+    ) -> Self {
         let memsize: usize = mappings.iter().map(|r| r.size).sum();
         // Page size is the same for all memory regions, so just grab the first one
         let first_mapping = mappings.first().unwrap_or_else(|| {
             panic!(
-                "Cannot get the first mapping. Mappings size is {}. Received body: {body}",
+                "Cannot get the first mapping. Mappings size is {}.",
                 mappings.len()
             )
         });
@@ -195,11 +224,42 @@ impl UffdHandler {
 
         let uffd = unsafe { Uffd::from_raw_fd(uffd.into_raw_fd()) };
 
-        Self {
-            mem_regions: mappings,
-            page_size,
-            backing_buffer,
-            uffd,
+        match (&guest_memfd, &userfault_bitmap_memfd) {
+            (Some(guestmem_file), Some(bitmap_file)) => {
+                let guest_memfd_addr =
+                    Some(Self::mmap_helper(size, guestmem_file.as_raw_fd()) as *mut u8);
+
+                let bitmap_ptr = Self::mmap_helper(size, bitmap_file.as_raw_fd()) as *mut AtomicU64;
+
+                // SAFETY: The bitmap pointer is valid and the size is correct.
+                let userfault_bitmap = Some(unsafe {
+                    UserfaultBitmap::new(bitmap_ptr, memsize, NonZero::new(page_size).unwrap())
+                });
+
+                Self {
+                    mem_regions: mappings,
+                    page_size,
+                    backing_buffer,
+                    uffd,
+                    guest_memfd,
+                    guest_memfd_addr,
+                    userfault_bitmap,
+                }
+            }
+            (None, None) => Self {
+                mem_regions: mappings,
+                page_size,
+                backing_buffer,
+                uffd,
+                guest_memfd: None,
+                guest_memfd_addr: None,
+                userfault_bitmap: None,
+            },
+            (_, _) => {
+                panic!(
+                    "Only both guest_memfd and userfault_bitmap_memfd can be set at the same time."
+                );
+            }
         }
     }
 
@@ -235,6 +295,10 @@ impl UffdHandler {
             "Could not find addr: {:?} within guest region mappings.",
             addr
         );
+    }
+
+    pub fn size(&self) -> usize {
+        self.mem_regions.iter().map(|r| r.size).sum()
     }
 
     fn populate_from_file(&self, region: &GuestRegionMapping, dst: u64, len: usize) -> bool {
@@ -274,6 +338,58 @@ fn is_memfd(file: &File) -> bool {
     file.metadata().is_ok_and(|meta| meta.is_file())
 }
 
+struct UffdMsgIterator {
+    stream: UnixStream,
+    buffer: Vec<u8>,
+    current_pos: usize,
+}
+
+impl Iterator for UffdMsgIterator {
+    type Item = FaultRequest;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.stream.read(&mut self.buffer[self.current_pos..]) {
+            Ok(bytes_read) => self.current_pos += bytes_read,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                // Continue with existing buffer data
+            }
+            Err(e) => panic!("Failed to read from stream: {}", e,),
+        }
+
+        if self.current_pos == 0 {
+            return None;
+        }
+
+        let str_slice = std::str::from_utf8(&self.buffer[..self.current_pos]).unwrap();
+        let mut stream: StreamDeserializer<_, Self::Item> =
+            Deserializer::from_str(str_slice).into_iter();
+
+        match stream.next()? {
+            Ok(value) => {
+                let consumed = stream.byte_offset();
+                self.buffer.copy_within(consumed..self.current_pos, 0);
+                self.current_pos -= consumed;
+                Some(value)
+            }
+            Err(e) => panic!(
+                "Failed to deserialize JSON message: {}. Error: {}",
+                String::from_utf8_lossy(&self.buffer[..self.current_pos]),
+                e
+            ),
+        }
+    }
+}
+
+impl UffdMsgIterator {
+    fn new(stream: UnixStream) -> Self {
+        Self {
+            stream,
+            buffer: vec![0u8; 4096],
+            current_pos: 0,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Runtime {
     stream: UnixStream,
@@ -282,7 +398,9 @@ pub struct Runtime {
     backing_file: Option<File>,
     backing_memory: *mut u8,
     backing_memory_size: usize,
-    uffds: HashMap<i32, UffdHandler>,
+    /// Serves the page faults of a restore. A handler that is the memory backend of a boot has
+    /// none: Firecracker sends no uffd then.
+    handler: Option<UffdHandler>,
     /// The guest memory memfd, when Firecracker shares it (`SharedMemfd` on restore, or
     /// `machine-config.mem_backend` at boot). These example handlers only hold on to it.
     memfd: Option<File>,
@@ -315,13 +433,16 @@ impl Runtime {
             backing_memory = ret.cast();
         }
 
+        let (handler, memfd) =
+            Runtime::construct_handler(&stream, backing_memory, backing_memory_size);
+
         Self {
             stream,
             backing_file,
             backing_memory,
             backing_memory_size,
-            uffds: HashMap::default(),
-            memfd: None,
+            handler,
+            memfd,
         }
     }
 
@@ -362,21 +483,97 @@ impl Runtime {
         }));
     }
 
-    /// Polls the `UnixStream` and UFFD fds in a loop.
-    /// When stream is polled, Firecracker's handshake is received: a new
-    /// uffd to serve page faults for, the guest memory memfd, or both.
+    pub fn send_fault_reply(&mut self, fault_reply: FaultReply) {
+        let reply = UffdMsgToFirecracker::FaultRep(fault_reply);
+        let reply_json = serde_json::to_string(&reply).unwrap();
+        self.stream.write_all(reply_json.as_bytes()).unwrap();
+    }
+
+    /// Receives Firecracker's handshake from `stream`: the memory layout, and the fds that come
+    /// with it. Which fds depends on how the microVM was started:
+    /// - `[uffd]` on a restore with `backend_type: Uffd`,
+    /// - `[uffd, guest_memfd, userfault bitmap memfd]` on such a restore of a secret free
+    ///   microVM,
+    /// - `[uffd, memfd]` on a restore with `backend_type: SharedMemfd`,
+    /// - `[memfd]` on a boot with `machine-config.mem_backend`.
+    ///
+    /// Returns the handler of the uffd, if there is one, and the guest memory memfd, if
+    /// Firecracker shares it.
+    pub fn construct_handler(
+        stream: &UnixStream,
+        backing_memory: *mut u8,
+        backing_memory_size: usize,
+    ) -> (Option<UffdHandler>, Option<File>) {
+        let (body, mut files) = UffdHandler::get_mappings_and_files(stream);
+
+        // Only a secret free microVM comes with three fds.
+        let (guest_memfd, userfault_bitmap_memfd) = if files.len() == 3 {
+            let userfault_bitmap_memfd = files.pop();
+            let guest_memfd = files.pop();
+            (guest_memfd, userfault_bitmap_memfd)
+        } else {
+            (None, None)
+        };
+
+        // Otherwise the memfd, when there is one, comes last, and unlike a uffd it is a
+        // regular file.
+        let mut memfd = None;
+        if files.last().is_some_and(is_memfd) {
+            let file = files.pop().unwrap();
+            let size = file.metadata().expect("cannot stat memfd").len();
+            println!("Received guest memory memfd of {size} bytes");
+            memfd = Some(file);
+        }
+
+        let handler = files.pop().map(|uffd| {
+            let mappings =
+                serde_json::from_str::<Vec<GuestRegionMapping>>(&body).unwrap_or_else(|_| {
+                    panic!("Cannot deserialize memory mappings. Received body: {body}")
+                });
+            UffdHandler::from_mappings(
+                mappings,
+                uffd,
+                guest_memfd,
+                userfault_bitmap_memfd,
+                backing_memory,
+                backing_memory_size,
+            )
+        });
+
+        (handler, memfd)
+    }
+
+    /// Polls the `UnixStream` and the UFFD fd, if there is one, in a loop.
+    /// When stream is polled, the fault requests Firecracker sent are
+    /// handled by calling `pf_vcpu_event_dispatch`, and replied to.
     /// When uffd is polled, page fault is handled by
     /// calling `pf_event_dispatch` with corresponding
     /// uffd object passed in.
-    pub fn run(&mut self, pf_event_dispatch: impl Fn(&mut UffdHandler)) {
+    pub fn run(
+        &mut self,
+        pf_event_dispatch: impl Fn(&mut UffdHandler),
+        pf_vcpu_event_dispatch: impl Fn(&mut UffdHandler, usize),
+    ) {
         let mut pollfds = vec![];
 
-        // Poll the stream for Firecracker's handshake
+        // Poll the stream for fault requests from Firecracker
         pollfds.push(libc::pollfd {
             fd: self.stream.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         });
+
+        // The memory backend of a boot has no uffd to poll: it only holds on to the memfd.
+        if let Some(handler) = &self.handler {
+            pollfds.push(libc::pollfd {
+                fd: handler.uffd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+
+        let mut uffd_msg_iter =
+            UffdMsgIterator::new(self.stream.try_clone().expect("Failed to clone stream"));
 
         loop {
             let pollfd_ptr = pollfds.as_mut_ptr();
@@ -390,43 +587,35 @@ impl Runtime {
                 panic!("Could not poll for events!")
             }
 
-            for i in 0..pollfds.len() {
+            for fd in &pollfds {
                 if nready == 0 {
                     break;
                 }
-                if pollfds[i].revents & libc::POLLIN != 0 {
+                if fd.revents & libc::POLLIN != 0 {
                     nready -= 1;
-                    if pollfds[i].fd == self.stream.as_raw_fd() {
-                        // Handle the handshake from the stream. The fds that come with the
-                        // memory layout depend on how the microVM was started: `[uffd]` on
-                        // a restore with `backend_type: Uffd`, `[uffd, memfd]` with
-                        // `backend_type: SharedMemfd`, `[memfd]` on a boot with
-                        // `machine-config.mem_backend`. The memfd, when there is one, comes
-                        // last, and unlike a uffd it is a regular file.
-                        let (body, mut files) = UffdHandler::get_mappings_and_files(&self.stream);
-                        if files.last().is_some_and(is_memfd) {
-                            let memfd = files.pop().unwrap();
-                            let size = memfd.metadata().expect("cannot stat memfd").len();
-                            println!("Received guest memory memfd of {size} bytes");
-                            self.memfd = Some(memfd);
-                        }
-                        if let Some(uffd) = files.pop() {
-                            let handler = UffdHandler::new(
-                                &body,
-                                uffd,
-                                self.backing_memory,
-                                self.backing_memory_size,
+                    if fd.fd == self.stream.as_raw_fd() {
+                        for fault_request in uffd_msg_iter.by_ref() {
+                            // Only a restore sends fault requests, and it comes with a uffd.
+                            let handler = self
+                                .handler
+                                .as_mut()
+                                .expect("fault request without a uffd to serve");
+                            let page_size = handler.page_size;
+
+                            assert!(
+                                (fault_request.offset as usize) < handler.size(),
+                                "received bogus offset from firecracker"
                             );
-                            pollfds.push(libc::pollfd {
-                                fd: handler.uffd.as_raw_fd(),
-                                events: libc::POLLIN,
-                                revents: 0,
-                            });
-                            self.uffds.insert(handler.uffd.as_raw_fd(), handler);
+
+                            // Handle one of FaultRequest page faults
+                            pf_vcpu_event_dispatch(handler, fault_request.offset as usize);
+
+                            self.send_fault_reply(fault_request.into_reply(page_size as u64));
                         }
                     } else {
-                        // Handle one of uffd page faults
-                        pf_event_dispatch(self.uffds.get_mut(&pollfds[i].fd).unwrap());
+                        // Handle one of uffd page faults. The stream aside, only the uffd
+                        // is polled.
+                        pf_event_dispatch(self.handler.as_mut().expect("no uffd to serve"));
                     }
                 }
             }
@@ -471,7 +660,7 @@ mod tests {
             let (stream, _) = listener.accept().expect("Cannot listen on UDS socket");
             // Update runtime with actual runtime
             let runtime = uninit_runtime.write(Runtime::new(stream, Some(file)));
-            runtime.run(|_: &mut UffdHandler| {});
+            runtime.run(|_: &mut UffdHandler| {}, |_: &mut UffdHandler, _: usize| {});
         });
 
         // wait for runtime thread to initialize itself
@@ -480,6 +669,7 @@ mod tests {
         let stream =
             UnixStream::connect(dummy_socket_path_clone).expect("Cannot connect to the socket");
 
+        #[allow(deprecated)]
         let dummy_memory_region = vec![GuestRegionMapping {
             base_host_virt_addr: 0,
             size: 0x1000,
@@ -488,32 +678,32 @@ mod tests {
         }];
         let dummy_memory_region_json = serde_json::to_string(&dummy_memory_region).unwrap();
 
+        // Send the mapping message to the runtime.
+        // We expect for the runtime to create a corresponding UffdHandler.
         // An eventfd stands in for the uffd: like a uffd, it is not a regular file.
-        let dummy_file_1 = EventFd::new(0).unwrap();
-        let dummy_fd_1 = dummy_file_1.as_raw_fd();
+        let dummy_file = EventFd::new(0).unwrap();
+        let dummy_fd = dummy_file.as_raw_fd();
         stream
-            .send_with_fd(dummy_memory_region_json.as_bytes(), dummy_fd_1)
+            .send_with_fd(dummy_memory_region_json.as_bytes(), dummy_fd)
             .unwrap();
         // wait for the runtime thread to process message
         std::thread::sleep(std::time::Duration::from_millis(100));
         unsafe {
-            assert_eq!((*runtime_ptr).uffds.len(), 1);
-        }
-
-        let dummy_file_2 = EventFd::new(0).unwrap();
-        let dummy_fd_2 = dummy_file_2.as_raw_fd();
-        stream
-            .send_with_fd(dummy_memory_region_json.as_bytes(), dummy_fd_2)
-            .unwrap();
-        // wait for the runtime thread to process message
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        unsafe {
-            assert_eq!((*runtime_ptr).uffds.len(), 2);
+            assert_eq!(
+                (*runtime_ptr)
+                    .handler
+                    .as_ref()
+                    .expect("no handler for the uffd")
+                    .mem_regions
+                    .len(),
+                dummy_memory_region.len()
+            );
         }
 
         // there is no way to properly stop runtime, so
         // we send a message with an incorrect memory region
         // to cause runtime thread to panic
+        #[allow(deprecated)]
         let error_memory_region = vec![GuestRegionMapping {
             base_host_virt_addr: 0,
             size: 0,
@@ -522,7 +712,7 @@ mod tests {
         }];
         let error_memory_region_json = serde_json::to_string(&error_memory_region).unwrap();
         stream
-            .send_with_fd(error_memory_region_json.as_bytes(), dummy_fd_2)
+            .send_with_fd(error_memory_region_json.as_bytes(), dummy_fd)
             .unwrap();
 
         runtime_thread.join().unwrap_err();
@@ -536,14 +726,10 @@ mod tests {
         let socket_path = tmp_dir.as_path().join("memfd_socket");
         let socket_path_clone = socket_path.clone();
 
-        let mut uninit_runtime = Box::new(MaybeUninit::<Runtime>::uninit());
-        let runtime_ptr = uninit_runtime.as_ptr().cast::<Runtime>();
-
         let runtime_thread = std::thread::spawn(move || {
             let listener = UnixListener::bind(socket_path).expect("Cannot bind to socket path");
             let (stream, _) = listener.accept().expect("Cannot listen on UDS socket");
-            let runtime = uninit_runtime.write(Runtime::new(stream, None));
-            runtime.run(|_: &mut UffdHandler| panic!("no page faults to serve"));
+            Runtime::new(stream, None)
         });
         std::thread::sleep(std::time::Duration::from_millis(100));
 
@@ -562,15 +748,11 @@ mod tests {
         stream
             .send_with_fd(regions_json.as_bytes(), memfd.as_file().as_raw_fd())
             .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        unsafe {
-            assert!((*runtime_ptr).uffds.is_empty());
-            let received = (*runtime_ptr).memfd.as_ref().expect("memfd not received");
-            assert_eq!(received.metadata().unwrap().len(), 0x2000);
-        }
 
-        // Closing the connection makes the runtime give up on the handshake and panic.
-        drop(stream);
-        runtime_thread.join().unwrap_err();
+        // The runtime is constructed once the handshake is received.
+        let runtime = runtime_thread.join().unwrap();
+        assert!(runtime.handler.is_none());
+        let received = runtime.memfd.as_ref().expect("memfd not received");
+        assert_eq!(received.metadata().unwrap().len(), 0x2000);
     }
 }
