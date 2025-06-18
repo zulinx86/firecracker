@@ -39,7 +39,7 @@ use crate::vmm_config::boot_source::BootSourceConfig;
 use crate::vmm_config::instance_info::InstanceInfo;
 use crate::vmm_config::machine_config::{HugePageConfig, MachineConfigError, MachineConfigUpdate};
 use crate::vmm_config::memory_hotplug::MemoryHotplugConfigError;
-use crate::vmm_config::snapshot::{CreateSnapshotParams, LoadSnapshotParams};
+use crate::vmm_config::snapshot::{CreateSnapshotParams, LoadSnapshotParams, MemBackendType};
 use crate::vstate::kvm::KvmState;
 use crate::vstate::memory::{
     self, GuestMemoryState, GuestRegionMmap, GuestRegionType, MemfdBacking, MemoryError,
@@ -456,6 +456,26 @@ pub fn restore_from_snapshot(
     vm_resources: &mut VmResources,
 ) -> Result<Arc<Mutex<Vmm>>, RestoreFromSnapshotError> {
     let mut microvm_state = snapshot_state_from_file(&params.snapshot_path)?;
+
+    // Guest memory of a secret free microVM is a guest_memfd, which only a restore with the
+    // `Uffd` backend populates. Neither a mapping of the snapshot file nor the memfd of the
+    // `SharedMemfd` backend can take its place.
+    if microvm_state.vm_info.secret_free {
+        let incompatible_backend = match params.mem_backend.backend_type {
+            MemBackendType::File => Some("file memory backend"),
+            MemBackendType::SharedMemfd => Some("shared memfd memory backend"),
+            MemBackendType::Uffd => None,
+        };
+        if let Some(backend) = incompatible_backend {
+            return Err(RestoreFromSnapshotError::Build(
+                BuildMicrovmFromSnapshotError::VmUpdateConfig(MachineConfigError::Incompatible(
+                    "secret freedom",
+                    backend,
+                )),
+            ));
+        }
+    }
+
     match &mut microvm_state.device_states.virtio_state {
         VirtioDevicesState::Mmio(devices) => apply_device_overrides(devices, params)?,
         VirtioDevicesState::Pci(pci) => apply_device_overrides(&mut pci.virtio_devices, params)?,
