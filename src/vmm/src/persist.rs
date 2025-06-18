@@ -7,6 +7,7 @@ use std::fmt::Debug;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::io::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -647,9 +648,13 @@ pub enum GuestMemoryFromUffdError {
 // TODO remove these when the UFFD crate supports minor faults for guest_memfd
 const UFFDIO_REGISTER_MODE_MINOR: u64 = 1 << 2;
 
+type GuestMemoryResult =
+    Result<(Vec<GuestRegionMmap>, Option<Uffd>, Option<UnixStream>), GuestMemoryFromUffdError>;
+
 /// Creates guest memory for a restore served by a page fault handler: anonymous memory, or a
 /// mapping of `guest_memfd` if there is one. The handler at `mem_uds_path` receives the
 /// userfaultfd, in the latter case followed by `guest_memfd` and the userfault bitmap memfd.
+/// The connection to the handler is returned as well.
 pub fn guest_memory_from_uffd(
     mem_uds_path: &Path,
     mem_state: &GuestMemoryState,
@@ -657,7 +662,7 @@ pub fn guest_memory_from_uffd(
     huge_pages: HugePageConfig,
     guest_memfd: Option<File>,
     userfault_bitmap_memfd: Option<&File>,
-) -> Result<(Vec<GuestRegionMmap>, Option<Uffd>), GuestMemoryFromUffdError> {
+) -> GuestMemoryResult {
     let guest_memfd_fd = guest_memfd.as_ref().map(|f| f.as_raw_fd());
     let guest_memory = match guest_memfd {
         // guest_memfd is laid out like the snapshot file, so map the regions from it in order.
@@ -686,8 +691,13 @@ pub fn guest_memory_from_uffd(
         );
     }
 
-    Handshake::new(guest_memory.iter(), huge_pages).send(mem_uds_path, &fds)?;
-    Ok((guest_memory, Some(uffd)))
+    let socket =
+        Handshake::new(guest_memory.iter(), huge_pages).connect_and_send(mem_uds_path, &fds)?;
+    socket
+        .set_nonblocking(true)
+        .expect("Cannot set non-blocking");
+
+    Ok((guest_memory, Some(uffd), Some(socket)))
 }
 
 /// Like [`guest_memory_from_uffd`], with guest memory in a memfd that the handshake carries
@@ -1167,7 +1177,7 @@ mod tests {
 
         // Without sharing, the handshake carries the uffd alone.
         drop(uffd);
-        let (_, uffd) = guest_memory_from_uffd(
+        let (_, uffd, _socket) = guest_memory_from_uffd(
             uds_path,
             &mem_state,
             false,

@@ -496,6 +496,7 @@ pub fn build_and_boot_enclave(
         boot_source_config: vm_resources.boot_source.config.clone(),
         shutdown_exit_code: None,
         vm: Vm::Enclave(enclave_vm),
+        uffd_socket: None,
         device_manager,
         can_create_diff_snapshots: true,
     };
