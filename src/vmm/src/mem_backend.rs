@@ -85,6 +85,24 @@ impl Handshake {
     /// memory memfd, depending on the backend), then keeps the connection open for the life of the
     /// process.
     pub fn send(&self, uds_path: &Path, fds: &[RawFd]) -> Result<(), HandshakeError> {
+        let socket = self.connect_and_send(uds_path, fds)?;
+
+        // We prevent Rust from closing the socket file descriptor to avoid a potential race
+        // condition between the mappings message and the connection shutdown. If the latter
+        // arrives at the backend first, the backend never sees the mappings.
+        forget(socket);
+
+        Ok(())
+    }
+
+    /// Like [`Handshake::send`], but returns the connection instead of keeping it open for the
+    /// life of the process, for a caller that goes on talking to the backend over it. The
+    /// caller must not close it before the backend has received the message.
+    pub fn connect_and_send(
+        &self,
+        uds_path: &Path,
+        fds: &[RawFd],
+    ) -> Result<UnixStream, HandshakeError> {
         // This is safe to unwrap() because we control the contents of the vector
         // (i.e GuestRegionMapping entries).
         let backend_mappings = serde_json::to_string(&self.regions).unwrap();
@@ -126,12 +144,7 @@ impl Handshake {
             fds,
         )?;
 
-        // We prevent Rust from closing the socket file descriptor to avoid a potential race
-        // condition between the mappings message and the connection shutdown. If the latter
-        // arrives at the backend first, the backend never sees the mappings.
-        forget(socket);
-
-        Ok(())
+        Ok(socket)
     }
 }
 
