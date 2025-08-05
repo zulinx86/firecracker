@@ -715,7 +715,7 @@ pub fn guest_memory_from_uffd(
         Handshake::new(guest_memory.iter(), huge_pages).connect_and_send(mem_uds_path, &fds)?;
     socket
         .set_nonblocking(true)
-        .expect("Cannot set non-blocking");
+        .map_err(HandshakeError::Connect)?;
 
     Ok((guest_memory, Some(uffd), Some(socket)))
 }
