@@ -634,7 +634,7 @@ pub fn build_microvm_from_snapshot(
     // Build custom CPU config if a custom template is provided.
     let mut vm = KvmVm::new(kvm, false).map_err(StartMicrovmError::KvmVm)?;
 
-    vm.restore_memory_regions(guest_memory, &microvm_state.vm_state.memory)
+    vm.restore_memory_regions(guest_memory, &microvm_state.vm_state.memory, None)
         .map_err(StartMicrovmError::KvmVm)?;
     vm.set_uffd(uffd);
 
