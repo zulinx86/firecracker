@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::utils::Version;
 use serde::{Deserialize, Serialize};
-use userfaultfd::{FeatureFlags, Uffd, UffdBuilder};
+use userfaultfd::{FeatureFlags, RegisterMode, Uffd, UffdBuilder};
 
 #[cfg(target_arch = "aarch64")]
 use crate::arch::aarch64::vcpu::get_manufacturer_id_from_host;
@@ -38,7 +38,7 @@ use crate::vmm_config::boot_source::BootSourceConfig;
 use crate::vmm_config::instance_info::InstanceInfo;
 use crate::vmm_config::machine_config::{HugePageConfig, MachineConfigError, MachineConfigUpdate};
 use crate::vmm_config::memory_hotplug::MemoryHotplugConfigError;
-use crate::vmm_config::snapshot::{CreateSnapshotParams, LoadSnapshotParams, MemBackendType};
+use crate::vmm_config::snapshot::{CreateSnapshotParams, LoadSnapshotParams};
 use crate::vstate::kvm::KvmState;
 use crate::vstate::memory::{
     self, GuestMemoryState, GuestRegionMmap, GuestRegionType, MemfdBacking, MemoryError,
@@ -508,50 +508,12 @@ pub fn restore_from_snapshot(
     // Some sanity checks before building the microvm.
     snapshot_state_sanity_check(&microvm_state)?;
 
-    let mem_backend_path = &params.mem_backend.backend_path;
-    let mem_state = &microvm_state.vm_state.memory;
-
-    let (guest_memory, uffd) = match params.mem_backend.backend_type {
-        MemBackendType::File => {
-            if vm_resources.machine_config.huge_pages.is_hugetlbfs() {
-                return Err(RestoreFromSnapshotGuestMemoryError::File(
-                    GuestMemoryFromFileError::HugetlbfsSnapshot,
-                )
-                .into());
-            }
-            (
-                guest_memory_from_file(
-                    mem_backend_path,
-                    mem_state,
-                    track_dirty_pages,
-                    vm_resources.machine_config.huge_pages,
-                )
-                .map_err(RestoreFromSnapshotGuestMemoryError::File)?,
-                None,
-            )
-        }
-        MemBackendType::Uffd => guest_memory_from_uffd(
-            mem_backend_path,
-            mem_state,
-            track_dirty_pages,
-            vm_resources.machine_config.huge_pages,
-        )
-        .map_err(RestoreFromSnapshotGuestMemoryError::Uffd)?,
-        MemBackendType::SharedMemfd => guest_memory_from_shared_memfd(
-            mem_backend_path,
-            mem_state,
-            track_dirty_pages,
-            vm_resources.machine_config.huge_pages,
-        )
-        .map_err(RestoreFromSnapshotGuestMemoryError::SharedMemfd)?,
-    };
     builder::build_microvm_from_snapshot(
         instance_info,
         event_manager,
         microvm_state,
-        guest_memory,
-        uffd,
         seccomp_filters,
+        params,
         vm_resources,
         params.clock_realtime,
     )
@@ -649,7 +611,8 @@ pub enum GuestMemoryFromFileError {
     HugetlbfsSnapshot,
 }
 
-fn guest_memory_from_file(
+/// Creates guest memory from a file.
+pub fn guest_memory_from_file(
     mem_file_path: &Path,
     mem_state: &GuestMemoryState,
     track_dirty_pages: bool,
@@ -677,25 +640,59 @@ pub enum GuestMemoryFromUffdError {
     Register(userfaultfd::Error),
     /// {0}
     Handshake(#[from] HandshakeError),
+    /// Cannot restore hugetlbfs backed snapshot when using Secret Freedom.
+    HugetlbfsSnapshot,
 }
 
-/// Creates anonymous guest memory for a restore served by a page fault handler. The handler at
-/// `mem_uds_path` receives the userfaultfd.
-fn guest_memory_from_uffd(
+// TODO remove these when the UFFD crate supports minor faults for guest_memfd
+const UFFDIO_REGISTER_MODE_MINOR: u64 = 1 << 2;
+
+/// Creates guest memory for a restore served by a page fault handler: anonymous memory, or a
+/// mapping of `guest_memfd` if there is one. The handler at `mem_uds_path` receives the
+/// userfaultfd, in the latter case followed by `guest_memfd` and the userfault bitmap memfd.
+pub fn guest_memory_from_uffd(
     mem_uds_path: &Path,
     mem_state: &GuestMemoryState,
     track_dirty_pages: bool,
     huge_pages: HugePageConfig,
+    guest_memfd: Option<File>,
+    userfault_bitmap_memfd: Option<&File>,
 ) -> Result<(Vec<GuestRegionMmap>, Option<Uffd>), GuestMemoryFromUffdError> {
-    let guest_memory = memory::anonymous(&mem_state.regions(), track_dirty_pages, huge_pages)?;
-    let uffd = register_uffd(&guest_memory)?;
-    Handshake::new(guest_memory.iter(), huge_pages).send(mem_uds_path, &[uffd.as_raw_fd()])?;
+    let guest_memfd_fd = guest_memfd.as_ref().map(|f| f.as_raw_fd());
+    let guest_memory = match guest_memfd {
+        // guest_memfd is laid out like the snapshot file, so map the regions from it in order.
+        Some(file) => MemfdBacking::from_file(file).allocate(
+            &mem_state.regions(),
+            track_dirty_pages,
+            huge_pages,
+        )?,
+        None => memory::anonymous(&mem_state.regions(), track_dirty_pages, huge_pages)?,
+    };
+
+    let mut mode = RegisterMode::MISSING;
+    if guest_memfd_fd.is_some() {
+        mode = RegisterMode::from_bits_retain(UFFDIO_REGISTER_MODE_MINOR);
+    }
+    let uffd = register_uffd(&guest_memory, mode)?;
+
+    // The handler expects the uffd first, then `guest_memfd` and the userfault bitmap memfd.
+    let mut fds = vec![uffd.as_raw_fd()];
+    if let Some(gmem) = guest_memfd_fd {
+        fds.push(gmem);
+        fds.push(
+            userfault_bitmap_memfd
+                .expect("memfd is not present")
+                .as_raw_fd(),
+        );
+    }
+
+    Handshake::new(guest_memory.iter(), huge_pages).send(mem_uds_path, &fds)?;
     Ok((guest_memory, Some(uffd)))
 }
 
 /// Like [`guest_memory_from_uffd`], with guest memory in a memfd that the handshake carries
 /// after the uffd.
-fn guest_memory_from_shared_memfd(
+pub fn guest_memory_from_shared_memfd(
     mem_uds_path: &Path,
     mem_state: &GuestMemoryState,
     track_dirty_pages: bool,
@@ -708,15 +705,18 @@ fn guest_memory_from_shared_memfd(
         .ok_or(MemoryError::OffsetTooLarge)?;
     let mut backing = MemfdBacking::new(total_size, huge_pages)?;
     let guest_memory = backing.allocate(&regions, track_dirty_pages, huge_pages)?;
-    let uffd = register_uffd(&guest_memory)?;
+    let uffd = register_uffd(&guest_memory, RegisterMode::MISSING)?;
     // The uffd comes first and the memfd last; this order is part of the API.
     Handshake::new(guest_memory.iter(), huge_pages)
         .send(mem_uds_path, &[uffd.as_raw_fd(), backing.file.as_raw_fd()])?;
     Ok((guest_memory, Some(uffd)))
 }
 
-/// Creates a userfaultfd and registers every region of `guest_memory` with it.
-fn register_uffd(guest_memory: &[GuestRegionMmap]) -> Result<Uffd, GuestMemoryFromUffdError> {
+/// Creates a userfaultfd and registers every region of `guest_memory` with it in `mode`.
+fn register_uffd(
+    guest_memory: &[GuestRegionMmap],
+    mode: RegisterMode,
+) -> Result<Uffd, GuestMemoryFromUffdError> {
     let mut uffd_builder = UffdBuilder::new();
 
     // We only make use of this if balloon devices are present, but we can enable it unconditionally
@@ -733,7 +733,7 @@ fn register_uffd(guest_memory: &[GuestRegionMmap]) -> Result<Uffd, GuestMemoryFr
         .map_err(GuestMemoryFromUffdError::Create)?;
 
     for mem_region in guest_memory {
-        uffd.register(mem_region.as_ptr().cast(), mem_region.size() as _)
+        uffd.register_with_mode(mem_region.as_ptr().cast(), mem_region.size() as _, mode)
             .map_err(GuestMemoryFromUffdError::Register)?;
     }
     Ok(uffd)
@@ -771,8 +771,8 @@ mod tests {
     use crate::vmm_config::pmem::PmemConfig;
     use crate::vmm_config::snapshot::SnapshotType;
     use crate::vmm_config::snapshot::{
-        DriveOverride, MemBackendConfig, NetworkOverride, PmemOverride, SnapshotLoadHugePageConfig,
-        VsockOverride,
+        DriveOverride, MemBackendConfig, MemBackendType, NetworkOverride, PmemOverride,
+        SnapshotLoadHugePageConfig, VsockOverride,
     };
     use crate::vmm_config::vsock::tests::default_config;
     use crate::vstate::memory::{GuestMemoryRegionState, GuestRegionType};
@@ -1167,8 +1167,15 @@ mod tests {
 
         // Without sharing, the handshake carries the uffd alone.
         drop(uffd);
-        let (_, uffd) =
-            guest_memory_from_uffd(uds_path, &mem_state, false, HugePageConfig::None).unwrap();
+        let (_, uffd) = guest_memory_from_uffd(
+            uds_path,
+            &mem_state,
+            false,
+            HugePageConfig::None,
+            None,
+            None,
+        )
+        .unwrap();
         let (_, files) = receive_handshake(&listener);
         assert!(uffd.is_some());
         assert_eq!(files.len(), 1);
