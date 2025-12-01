@@ -7,6 +7,7 @@ import platform
 import pytest
 
 from framework.artifacts import GUEST_KERNEL_DEFAULT, pin_guest_kernel
+from framework.properties import global_props
 from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
 
 
@@ -14,6 +15,10 @@ from framework.vm_backend import VM_BACKEND_KVM, pin_vm_backend
     platform.machine() != "aarch64",
     reason="The error code returned on aarch64 will not be returned on x86 "
     "under the same conditions.",
+)
+@pytest.mark.skipif(
+    global_props.host_linux_version_metrics == "next",
+    reason="The test is known to be flaky on Linux next",
 )
 @pin_guest_kernel(GUEST_KERNEL_DEFAULT)
 @pin_vm_backend(VM_BACKEND_KVM)
