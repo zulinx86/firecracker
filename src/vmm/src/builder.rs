@@ -74,8 +74,8 @@ use crate::vstate::memory::{
 use crate::vstate::resources::ResourceAllocator;
 use crate::vstate::vcpu::VcpuError;
 use crate::vstate::vm::{
-    GUEST_MEMFD_FLAG_MMAP, GUEST_MEMFD_FLAG_NO_DIRECT_MAP, KvmVm, MAX_SUPPORTED_KVM_VCPUS, Vm,
-    VmError,
+    GUEST_MEMFD_FLAG_INIT_SHARED, GUEST_MEMFD_FLAG_MMAP, GUEST_MEMFD_FLAG_NO_DIRECT_MAP,
+    GUEST_MEMFD_FLAG_WRITE, KvmVm, MAX_SUPPORTED_KVM_VCPUS, Vm, VmError,
 };
 use crate::{EventManager, Vmm, VmmError};
 
@@ -182,8 +182,7 @@ fn kvm_vcpu_count(machine_config: &MachineConfig) -> Result<u8, StartMicrovmErro
         .expect("vcpu_count validated <= MAX_SUPPORTED_KVM_VCPUS"))
 }
 
-const KVM_CAP_GUEST_MEMFD_MMAP: u32 = 244;
-const KVM_CAP_GUEST_MEMFD_NO_DIRECT_MAP: u32 = 245;
+const KVM_CAP_GUEST_MEMFD_FLAGS: u32 = 244;
 
 /// Builds and starts a microVM based on the current Firecracker VmResources configuration.
 ///
@@ -228,8 +227,7 @@ pub fn build_microvm_for_boot(
 
     if secret_free {
         kvm_capabilities.push(KvmCapability::Add(Cap::GuestMemfd as u32));
-        kvm_capabilities.push(KvmCapability::Add(KVM_CAP_GUEST_MEMFD_MMAP));
-        kvm_capabilities.push(KvmCapability::Add(KVM_CAP_GUEST_MEMFD_NO_DIRECT_MAP));
+        kvm_capabilities.push(KvmCapability::Add(KVM_CAP_GUEST_MEMFD_FLAGS));
     }
 
     let kvm = Kvm::new(kvm_capabilities)?;
@@ -245,7 +243,9 @@ pub fn build_microvm_for_boot(
                         .guest_memfd_size()
                         .map_err(StartMicrovmError::GuestMemory)?,
                 ),
-                GUEST_MEMFD_FLAG_MMAP | GUEST_MEMFD_FLAG_NO_DIRECT_MAP,
+                GUEST_MEMFD_FLAG_MMAP
+                    | GUEST_MEMFD_FLAG_INIT_SHARED
+                    | GUEST_MEMFD_FLAG_NO_DIRECT_MAP,
             )
             .map_err(VmmError::KvmVm)?,
         ),
@@ -684,7 +684,7 @@ pub fn build_microvm_from_snapshot(
     clock_realtime: bool,
 ) -> Result<Arc<Mutex<Vmm>>, BuildMicrovmFromSnapshotError> {
     // TODO: take it from kvm-bindings when userfault support is merged upstream
-    const KVM_CAP_USERFAULT: u32 = 246;
+    const KVM_CAP_USERFAULT: u32 = 245;
 
     // Build Vmm.
     debug!("event_start: build microvm from snapshot");
@@ -697,8 +697,7 @@ pub fn build_microvm_from_snapshot(
     let mut kvm_capabilities = microvm_state.kvm_state.kvm_cap_modifiers.clone();
     if secret_free {
         kvm_capabilities.push(KvmCapability::Add(Cap::GuestMemfd as u32));
-        kvm_capabilities.push(KvmCapability::Add(KVM_CAP_GUEST_MEMFD_MMAP));
-        kvm_capabilities.push(KvmCapability::Add(KVM_CAP_GUEST_MEMFD_NO_DIRECT_MAP));
+        kvm_capabilities.push(KvmCapability::Add(KVM_CAP_GUEST_MEMFD_FLAGS));
         kvm_capabilities.push(KvmCapability::Add(KVM_CAP_USERFAULT));
     }
 
@@ -712,7 +711,10 @@ pub fn build_microvm_from_snapshot(
         true => Some(
             vm.create_guest_memfd(
                 memory_size_from_mem_state(&microvm_state.vm_state.memory),
-                GUEST_MEMFD_FLAG_MMAP | GUEST_MEMFD_FLAG_NO_DIRECT_MAP,
+                GUEST_MEMFD_FLAG_MMAP
+                    | GUEST_MEMFD_FLAG_INIT_SHARED
+                    | GUEST_MEMFD_FLAG_NO_DIRECT_MAP
+                    | GUEST_MEMFD_FLAG_WRITE,
             )
             .map_err(VmmError::KvmVm)?,
         ),
