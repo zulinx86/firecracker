@@ -707,9 +707,6 @@ pub enum GuestMemoryFromUffdError {
     HugetlbfsSnapshot,
 }
 
-// TODO remove these when the UFFD crate supports minor faults for guest_memfd
-const UFFDIO_REGISTER_MODE_MINOR: u64 = 1 << 2;
-
 type GuestMemoryResult =
     Result<(Vec<GuestRegionMmap>, Option<Uffd>, Option<UnixStream>), GuestMemoryFromUffdError>;
 
@@ -738,7 +735,8 @@ pub fn guest_memory_from_uffd(
 
     let mut mode = RegisterMode::MISSING;
     if guest_memfd_fd.is_some() {
-        mode = RegisterMode::from_bits_retain(UFFDIO_REGISTER_MODE_MINOR);
+        // For secret-free VMs, register with both MISSING and MINOR modes
+        mode = RegisterMode::MISSING | RegisterMode::MINOR;
     }
     let uffd = register_uffd(&guest_memory, mode)?;
 
