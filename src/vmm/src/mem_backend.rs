@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use vmm_sys_util::sock_ctrl_msg::ScmSocket;
 
 use crate::vmm_config::machine_config::HugePageConfig;
-use crate::vstate::memory::GuestRegionMmap;
+use crate::vstate::memory::{GuestMemoryRegion, GuestRegionMmap};
 
 /// This describes the mapping between Firecracker base virtual address and
 /// offset in the buffer or file backend for a guest memory region. It is used
@@ -32,8 +32,12 @@ pub struct GuestRegionMapping {
     pub size: usize,
     /// Offset in the backend file/buffer where the region contents are.
     pub offset: u64,
+    /// Guest physical address start for this region.
+    pub gpa_start: u64,
     /// The configured page size for this memory region.
     pub page_size: usize,
+    /// Tracks if is guest memfd
+    pub is_guest_memfd: bool,
     /// The configured page size **in bytes** for this memory region. The name is
     /// wrong but cannot be changed due to being API, so this field is deprecated,
     /// to be removed in 2.0.
@@ -60,7 +64,8 @@ pub struct Handshake {
 }
 
 impl Handshake {
-    /// Describes `regions`, all backed by pages of the size `huge_pages` selects.
+    /// Describes `regions`, all backed by pages of the size `huge_pages` selects, and not by
+    /// `guest_memfd`.
     pub fn new<'a>(
         regions: impl Iterator<Item = &'a GuestRegionMmap>,
         huge_pages: HugePageConfig,
@@ -73,7 +78,10 @@ impl Handshake {
                 base_host_virt_addr: mem_region.as_ptr() as u64,
                 size: mem_region.size(),
                 offset,
+                gpa_start: mem_region.start_addr().0,
                 page_size: huge_pages.page_size(),
+                // The caller sets this for a restore into guest_memfd.
+                is_guest_memfd: false,
                 page_size_kib: huge_pages.page_size(),
             });
             offset += mem_region.size() as u64;
@@ -209,7 +217,9 @@ mod tests {
         );
         assert_eq!(regions[0].size, 0x20000);
         assert_eq!(regions[0].offset, 0);
+        assert_eq!(regions[0].gpa_start, 0);
         assert_eq!(regions[0].page_size, HugePageConfig::None.page_size());
+        assert!(!regions[0].is_guest_memfd);
         // Regions are contiguous in the memory file, whatever the gap between them in guest
         // physical memory.
         assert_eq!(
@@ -218,6 +228,7 @@ mod tests {
         );
         assert_eq!(regions[1].size, 0x10000);
         assert_eq!(regions[1].offset, 0x20000);
+        assert_eq!(regions[1].gpa_start, 0x100000);
     }
 
     #[test]
@@ -229,14 +240,18 @@ mod tests {
                     base_host_virt_addr: 0,
                     size: 0x100000,
                     offset: 0,
+                    gpa_start: 0,
                     page_size: HugePageConfig::None.page_size(),
+                    is_guest_memfd: false,
                     page_size_kib: HugePageConfig::None.page_size(),
                 },
                 GuestRegionMapping {
                     base_host_virt_addr: 0x100000,
                     size: 0x200000,
-                    offset: 0,
+                    offset: 0x100000,
+                    gpa_start: 0x100000,
                     page_size: HugePageConfig::Hugetlbfs2M.page_size(),
+                    is_guest_memfd: false,
                     page_size_kib: HugePageConfig::Hugetlbfs2M.page_size(),
                 },
             ],

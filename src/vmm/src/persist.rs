@@ -12,6 +12,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use crate::utils::Version;
+use bitcode::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 use userfaultfd::{FeatureFlags, RegisterMode, Uffd, UffdBuilder};
 
@@ -154,7 +155,7 @@ impl MicrovmState {
 }
 
 /// FaultRequest
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Encode, Decode)]
 pub struct FaultRequest {
     /// vCPU that encountered the fault
     pub vcpu: u32,
@@ -162,12 +163,12 @@ pub struct FaultRequest {
     pub offset: u64,
     /// Flags
     pub flags: u64,
-    /// Async PF token
-    pub token: Option<u32>,
+    /// Async PF GPA
+    pub gpa: Option<u64>,
 }
 
 /// FaultReply
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Encode, Decode)]
 pub struct FaultReply {
     /// vCPU that encountered the fault, from `FaultRequest` (if present, otherwise 0)
     pub vcpu: Option<u32>,
@@ -177,8 +178,8 @@ pub struct FaultReply {
     pub len: u64,
     /// Flags, must be copied from `FaultRequest`, otherwise 0
     pub flags: u64,
-    /// Async PF token, must be copied from `FaultRequest`, otherwise None
-    pub token: Option<u32>,
+    /// Async PF GPA, must be copied from `FaultRequest`, otherwise None
+    pub gpa: Option<u64>,
     /// Whether the populated pages are zero pages
     pub zero: bool,
 }
@@ -751,8 +752,11 @@ pub fn guest_memory_from_uffd(
         );
     }
 
-    let socket =
-        Handshake::new(guest_memory.iter(), huge_pages).connect_and_send(mem_uds_path, &fds)?;
+    let mut handshake = Handshake::new(guest_memory.iter(), huge_pages);
+    for region in &mut handshake.regions {
+        region.is_guest_memfd = guest_memfd_fd.is_some();
+    }
+    let socket = handshake.connect_and_send(mem_uds_path, &fds)?;
     socket
         .set_nonblocking(true)
         .map_err(HandshakeError::Connect)?;
