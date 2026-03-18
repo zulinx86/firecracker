@@ -504,6 +504,9 @@ pub fn build_and_boot_enclave(
         _guest_memfd: None,
         _eventfd: None,
         apf_stream: None,
+        apf_supported: false,
+        exitless_apf: Vec::new(),
+        exitless_apf_setup_done: false,
     };
     let vmm = Arc::new(Mutex::new(vmm));
     // Enclave VMs are already running after the NE start ioctl — there is no
