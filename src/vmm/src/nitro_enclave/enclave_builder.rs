@@ -497,8 +497,13 @@ pub fn build_and_boot_enclave(
         shutdown_exit_code: None,
         vm: Vm::Enclave(enclave_vm),
         uffd_socket: None,
+        vcpu_fds: Vec::new(),
+        _apf_pipe_reader: None,
         device_manager,
         can_create_diff_snapshots: true,
+        _guest_memfd: None,
+        _eventfd: None,
+        apf_stream: None,
     };
     let vmm = Arc::new(Mutex::new(vmm));
     // Enclave VMs are already running after the NE start ioctl — there is no
