@@ -13,6 +13,7 @@ from framework.utils import chroot
 from host_tools import cargo_build
 
 SOCKET_PATH = "/firecracker-uffd.sock"
+APF_SOCKET_PATH = "/apf.socket"
 
 
 class UffdHandler:
@@ -44,14 +45,17 @@ class UffdHandler:
             chroot_log_file = Path("/") / self._log_file
             with open(chroot_log_file, "w", encoding="utf-8") as logfile:
                 args = [f"/{self._handler_name}", self.socket_path]
+                # Only a restore has a snapshot to serve page faults from, and
+                # only then does Firecracker connect to the APF socket.
                 if self.snapshot is not None:
-                    args.append(self.snapshot.mem.name)
+                    args += [self.snapshot.mem.name, APF_SOCKET_PATH]
                 self._proc = subprocess.Popen(
                     args, stdout=logfile, stderr=subprocess.STDOUT
                 )
 
             # Wait for the handler to create the socket (UnixListener::bind
-            # binds and listens in one go), unless it exits first.
+            # binds and listens in one go), unless it exits first. A handler
+            # that uses the APF socket binds it before this one.
             for attempt in Retrying(
                 retry=retry_if_exception_type(AssertionError),
                 wait=wait_fixed(0.05),
@@ -67,6 +71,8 @@ class UffdHandler:
             # The page fault handler will create the socket path with root rights.
             # Change rights to the jailer's.
             os.chown(self.socket_path, uid, gid)
+            if os.path.exists(APF_SOCKET_PATH):
+                os.chown(APF_SOCKET_PATH, uid, gid)
 
     @property
     def proc(self):

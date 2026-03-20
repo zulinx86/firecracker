@@ -24,12 +24,15 @@ fn main() {
         .map(|path| File::open(path).expect("Cannot open memfile"));
     let apf_sock_path = args.next();
 
+    // Bind the APF socket before the UFFD socket: whoever starts this handler takes the
+    // appearance of the UFFD socket as the sign that it has created its sockets.
+    let apf_listener = apf_sock_path
+        .map(|apf_path| UnixListener::bind(apf_path).expect("Cannot bind to APF socket path"));
     let listener = UnixListener::bind(uffd_sock_path).expect("Cannot bind to socket path");
 
     // Firecracker connects to APF first (before snapshot load), then UFFD (during snapshot load).
     // Accept in the same order to avoid deadlock.
-    let apf_stream = if let Some(apf_path) = apf_sock_path {
-        let apf_listener = UnixListener::bind(apf_path).expect("Cannot bind to APF socket path");
+    let apf_stream = if let Some(apf_listener) = apf_listener {
         let (apf_stream, _) = apf_listener
             .accept()
             .expect("Cannot listen on APF UDS socket");
