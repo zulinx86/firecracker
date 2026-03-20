@@ -952,7 +952,6 @@ impl Runtime {
                                 "received bogus offset from firecracker"
                             );
 
-                            // Handle one of FaultRequest page faults
                             pf_vcpu_event_dispatch(handler, fault_request.offset as usize);
 
                             self.send_fault_reply(fault_request.into_reply(page_size as u64));
