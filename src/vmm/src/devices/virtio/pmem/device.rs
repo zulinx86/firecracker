@@ -648,7 +648,7 @@ mod tests {
 
     #[test]
     fn test_queue_accessors() {
-        let kvm = Kvm::new(vec![]).unwrap();
+        let kvm = Kvm::new(vec![], false, false).unwrap();
         let vm = Arc::new(KvmVm::new(kvm, false).unwrap());
         let backing_file = TempFile::new().unwrap();
         backing_file.as_file().set_len(0x20_0000).unwrap();
@@ -665,7 +665,7 @@ mod tests {
 
     #[test]
     fn test_from_config() {
-        let kvm = Kvm::new(vec![]).unwrap();
+        let kvm = Kvm::new(vec![], false, false).unwrap();
         let vm = Arc::new(KvmVm::new(kvm, false).unwrap());
 
         let config = PmemConfig {
@@ -707,7 +707,7 @@ mod tests {
 
     #[test]
     fn test_process_chain() {
-        let kvm = Kvm::new(vec![]).unwrap();
+        let kvm = Kvm::new(vec![], false, false).unwrap();
         let vm = Arc::new(KvmVm::new(kvm, false).unwrap());
 
         let dummy_file = TempFile::new().unwrap();
