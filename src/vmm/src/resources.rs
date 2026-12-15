@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use vm_memory::GuestAddress;
 
 use crate::cpu_config::templates::CustomCpuTemplate;
-use crate::devices::virtio::block::device::Block;
 use crate::devices::virtio::device::VirtioDevice;
 use crate::logger::{LoggerConfig, info};
 use crate::mmds;
@@ -302,13 +301,6 @@ impl VmResources {
                     "userspace bounce buffers",
                 ));
             }
-
-            if self.async_block_engine_used() {
-                return Err(MachineConfigError::Incompatible(
-                    "async block engine",
-                    "userspace bounce buffers",
-                ));
-            }
         }
         self.machine_config = updated;
 
@@ -396,12 +388,6 @@ impl VmResources {
         block_device_config: BlockDeviceConfig,
     ) -> Result<(), DriveError> {
         if self.machine_config.secret_free {
-            if block_device_config.file_engine_type == Some(FileEngineType::Async) {
-                return Err(DriveError::IncompatibleWithSecretFreedom(
-                    "async file engine",
-                ));
-            }
-
             if block_device_config.socket.is_some() {
                 return Err(DriveError::IncompatibleWithSecretFreedom("vhost-user-blk"));
             }
@@ -527,16 +513,6 @@ impl VmResources {
             .devices
             .iter()
             .any(|b| b.lock().expect("Poisoned lock").is_vhost_user())
-    }
-
-    fn async_block_engine_used(&self) -> bool {
-        self.block
-            .devices
-            .iter()
-            .any(|b| match &*b.lock().unwrap() {
-                Block::Virtio(b) => b.file_engine_type() == FileEngineType::Async,
-                Block::VhostUser(_) => false,
-            })
     }
 
     /// Whether guest memory has to be backed by a memfd rather than anonymous memory.
