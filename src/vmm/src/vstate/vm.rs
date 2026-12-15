@@ -818,7 +818,7 @@ impl KvmVm {
                 self.guest_memory()
                     .dump(&mut MaybeBounce::<_, 4096>::new_persistent(
                         &file,
-                        self.secret_free(),
+                        false,
                     ))?;
                 self.reset_dirty_bitmap();
                 self.guest_memory().reset_dirty();

@@ -300,9 +300,10 @@ impl DeviceManager {
     ) -> Result<(), AttachDeviceError> {
         let vm = vm.as_kvm().ok_or(AttachDeviceError::NotSupported)?;
 
-        if secret_free {
-            device.lock().unwrap().force_userspace_bounce_buffers()
-        }
+        // Experiment: do not force userspace bounce buffers for secret_free
+        // VMs, to check whether the host kernel handles I/O on guest_memfd
+        // memory without a direct map.
+        let _ = secret_free;
 
         match &mut self.virtio_devices {
             VirtioDevices::Mmio(mmio_devices) => mmio_devices

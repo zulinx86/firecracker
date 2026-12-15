@@ -276,7 +276,7 @@ pub fn build_microvm_for_boot(
     let entry_point = load_kernel(
         MaybeBounce::<_, 4096>::new_persistent(
             boot_config.kernel_file.try_clone().unwrap(),
-            secret_free,
+            false,
         ),
         guest_memory,
     )?;
@@ -289,7 +289,7 @@ pub fn build_microvm_for_boot(
 
             Some(InitrdConfig::from_reader(
                 guest_memory,
-                MaybeBounce::<_, 4096>::new_persistent(initrd_file.as_fd(), secret_free),
+                MaybeBounce::<_, 4096>::new_persistent(initrd_file.as_fd(), false),
                 u64_to_usize(size),
             )?)
         }
