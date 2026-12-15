@@ -93,6 +93,22 @@ def kvm_basic_config(
     which differs from Firecracker's default only in the enabling of the serial console.
     Reference: file:../../src/vmm/src/vmm_config/boot_source.rs::DEFAULT_KERNEL_CMDLINE
     """
+    # Experiment: FC_TEST_FORCE_SECRET_FREE=1 turns on secret_free for every
+    # microVM whose configuration allows it, so that the functional device
+    # tests run against guest_memfd memory without a direct map.
+    if (
+        os.environ.get("FC_TEST_FORCE_SECRET_FREE") == "1"
+        and secret_free is None
+        and huge_pages == HugePagesConfig.NONE
+        and not track_dirty_pages
+    ):
+        # Imported here because framework.properties imports this module.
+        # pylint: disable=import-outside-toplevel
+        from framework.properties import global_props
+
+        if global_props.secret_free_boot_supported:
+            secret_free = True
+
     # Omit the field for A/B revisions that predate secret-free support.
     # TODO: Remove this workaround once all A/B baseline revisions support secret_free.
     kwargs = {"secret_free": True} if secret_free else {}
